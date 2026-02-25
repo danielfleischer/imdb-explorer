@@ -14,7 +14,7 @@ A simple CLI application to search movies and shows using the OMDB API.
 Run the compiled binary with the movie or show title as an argument, and optionally a year argument `-y`. For example:
 
 ```bash
-./imdb "The Matrix"
+imdb the matrix
 ```
 
 > [!TIP]
