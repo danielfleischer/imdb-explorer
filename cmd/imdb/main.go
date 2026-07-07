@@ -1,8 +1,13 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/table"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -13,16 +18,10 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
-	"net/http"
-	"net/url"
-	"os"
-	"os/exec"
-	"runtime"
-	"strconv"
-	"strings"
+
+	"github.com/danielfleischer/imdb-explorer/pkg/imdb"
 )
 
-var apiKey = os.Getenv("OMDB_API_KEY")
 var Version = "dev"
 
 var (
@@ -33,67 +32,48 @@ var (
 	hintColor   = color.New(color.FgHiBlack, color.Bold).SprintFunc()
 )
 
-type Program struct {
-	Title    string `json:"Title"`
-	Year     string `json:"Year"`
-	IMDBID   string `json:"imdbID"`
-	Type     string `json:"Type"`
-	Seasons  string `json:"totalSeasons"`
-	Length   string `json:"Runtime"`
-	Episode  string `json:"Episode"`
-	Rating   string `json:"imdbRating"`
-	Released string `json:"Released"`
-	Genre    string `json:"Genre"`
-	Director string `json:"Director"`
-	Actors   string `json:"Actors"`
-	Plot     string `json:"Plot"`
-	Awards   string `json:"Awards"`
-}
+// state enumerates the screens the TUI can be in.
+type state int
 
-func newSearchCmd(query string, year string) tea.Cmd {
+const (
+	stateLoading         state = iota // fetching search results
+	stateList                         // main results table
+	stateNewQuery                     // entering a new query
+	stateEpisodeOptions               // "Find Episode" / "Browse" for a series
+	stateSeasonSelection              // choosing a season
+	stateEpisodeDisplay               // episode list for a season
+)
+
+func newSearchCmd(client *imdb.Client, query, year string) tea.Cmd {
 	return func() tea.Msg {
-		imdbIDs, err := searchOMDB(query, year)
+		programs, err := client.SearchWithDetails(query, year)
 		if err != nil {
 			return searchResultsMsg{err: err}
-		}
-		var programs []Program
-		for _, id := range imdbIDs {
-			program, err := getProgramInfo(id)
-			if err != nil {
-				return searchResultsMsg{err: err}
-			}
-			programs = append(programs, program)
 		}
 		return searchResultsMsg{programs: programs}
 	}
 }
 
-type EpisodeResponse struct {
-	Title    string    `json:"Title"`
-	Season   string    `json:"Season"`
-	Episodes []Program `json:"Episodes"`
-	Response string    `json:"Response"`
-}
-
 type detailsMsg struct {
-	details Program
+	details imdb.Program
 	err     error
 	imdbID  string
 }
 type searchResultsMsg struct {
-	programs []Program
+	programs []imdb.Program
 	err      error
 }
 
 type model struct {
+	client          *imdb.Client
 	table           table.Model
-	state           string
-	selectedProgram Program
-	programs        []Program
-	episodeRows     []Program
+	state           state
+	selectedProgram imdb.Program
+	programs        []imdb.Program
+	episodeRows     []imdb.Program
 	infoViewport    viewport.Model
 	showDetails     bool
-	programCache    map[string]Program
+	programCache    map[string]imdb.Program
 	newQueryInput   textinput.Model
 	spinner         spinner.Model
 	query           string
@@ -101,10 +81,7 @@ type model struct {
 }
 
 func (m model) Init() tea.Cmd {
-	s := spinner.New()
-	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("36"))
-	m.spinner = s
-	return tea.Batch(newSearchCmd(m.query, m.year), m.spinner.Tick)
+	return tea.Batch(newSearchCmd(m.client, m.query, m.year), m.spinner.Tick)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -115,27 +92,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.programs = msg.programs
 		m.table = builtShowsTable(msg.programs)
-		m.state = ""
+		m.state = stateList
 		return m, nil
 	case detailsMsg:
 		m.programCache[msg.imdbID] = msg.details
 		m.infoViewport.SetContent(buildDetails(msg.details))
 		return m, nil
 	}
-	if m.state == "newQuery" {
+	if m.state == stateNewQuery {
 		var cmd tea.Cmd
 		m.newQueryInput, cmd = m.newQueryInput.Update(msg)
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.String() == "enter" {
 			query := m.newQueryInput.Value()
-			m.state = "loading"
+			m.state = stateLoading
 			s := spinner.New()
 			s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("36"))
 			m.spinner = s
-			return m, tea.Batch(newSearchCmd(query, m.year), m.spinner.Tick)
+			return m, tea.Batch(newSearchCmd(m.client, query, m.year), m.spinner.Tick)
 		}
 		return m, cmd
 	}
-	if m.state == "loading" {
+	if m.state == stateLoading {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, tea.Batch(cmd, m.spinner.Tick)
@@ -153,9 +130,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return maybeUpdateDetails(m)
 		case "tab":
 			m.showDetails = !m.showDetails
-			if m.showDetails && (m.state == "" || m.state == "default" || m.state == "episodeDisplay") {
+			if m.showDetails && (m.state == stateList || m.state == stateEpisodeDisplay) {
 				var imdbID string
-				if m.state == "" || m.state == "default" {
+				if m.state == stateList {
 					imdbID = m.programs[m.table.Cursor()].IMDBID
 				} else {
 					imdbID = m.episodeRows[m.table.Cursor()].IMDBID
@@ -167,7 +144,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.infoViewport.SetContent(buildDetails(program))
 					return m, nil
 				}
-				return m, fetchDetailsCmd(imdbID)
+				return m, fetchDetailsCmd(m.client, imdbID)
 			}
 		case "s":
 			ti := textinput.New()
@@ -176,14 +153,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ti.CharLimit = 156
 			m.newQueryInput = ti
 			m.episodeRows = nil
-			m.state = "newQuery"
+			m.state = stateNewQuery
 			return m, nil
 		case "r":
 			var id string
 			switch m.state {
-			case "", "default":
+			case stateList:
 				id = m.programs[m.table.Cursor()].IMDBID
-			case "episodeDisplay":
+			case stateEpisodeDisplay:
 				id = m.episodeRows[m.table.Cursor()].IMDBID
 			}
 			if id != "" {
@@ -192,29 +169,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "b":
 			switch m.state {
-			case "episodeDisplay":
-				// Go back one level: from episodeDisplay to seasonSelection.
+			case stateEpisodeDisplay:
+				// Go back one level: from episode list to season selection.
 				return builtSeasonSelection(m)
-			case "seasonSelection", "episodeOptions":
-				// Go back one level: from seasonSelection (or episodeOptions) to main modal.
-				{
-					m.table = builtShowsTable(m.programs)
-					m.state = ""
-					if m.showDetails {
-						imdbID := m.programs[m.table.Cursor()].IMDBID
-						if program, ok := m.programCache[imdbID]; ok {
-							m.infoViewport.SetContent(buildDetails(program))
-							return m, nil
-						}
-						return m, fetchDetailsCmd(imdbID)
+			case stateSeasonSelection, stateEpisodeOptions:
+				// Go back one level: to the main results table.
+				m.table = builtShowsTable(m.programs)
+				m.state = stateList
+				if m.showDetails {
+					imdbID := m.programs[m.table.Cursor()].IMDBID
+					if program, ok := m.programCache[imdbID]; ok {
+						m.infoViewport.SetContent(buildDetails(program))
+						return m, nil
 					}
-					return m, nil
+					return m, fetchDetailsCmd(m.client, imdbID)
 				}
+				return m, nil
 			default:
 				return m, nil
 			}
 		case "enter":
-			if m.state == "" || m.state == "default" {
+			if m.state == stateList {
 				movie := m.programs[m.table.Cursor()]
 				if movie.Type == "series" {
 					m.selectedProgram = movie
@@ -231,13 +206,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						table.WithFocused(true),
 					)
 					m.table.SetHeight(len(optionsRows) + 2)
-					m.state = "episodeOptions"
+					m.state = stateEpisodeOptions
 					return m, nil
 				} else {
 					openBrowser(fmt.Sprintf("https://www.imdb.com/title/%s", movie.IMDBID))
 					return m, tea.Quit
 				}
-			} else if m.state == "episodeOptions" {
+			} else if m.state == stateEpisodeOptions {
 				selectedOption := m.table.SelectedRow()[0]
 				if selectedOption == "Browse" {
 					openBrowser(fmt.Sprintf("https://www.imdb.com/title/%s", m.selectedProgram.IMDBID))
@@ -245,9 +220,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else if selectedOption == "Find Episode" {
 					return builtSeasonSelection(m)
 				}
-			} else if m.state == "seasonSelection" {
+			} else if m.state == stateSeasonSelection {
 				selectedSeason := m.table.SelectedRow()[0]
-				episodes, err := getEpisodes(m.selectedProgram.IMDBID, selectedSeason)
+				episodes, err := m.client.Episodes(m.selectedProgram.IMDBID, selectedSeason)
 				if err != nil {
 					fmt.Println("Error fetching episodes:", err)
 					return m, tea.Quit
@@ -266,7 +241,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					{Title: "Link", Width: 0},
 				}
 				var tableRows []table.Row
-				var episodeRows []Program
+				var episodeRows []imdb.Program
 				for _, ep := range episodes {
 					episodeRows = append(episodeRows, ep)
 					tableRows = append(tableRows, table.Row{
@@ -284,12 +259,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				)
 				m.table.SetHeight(len(tableRows) + 2)
 				m.episodeRows = episodeRows
-				m.state = "episodeDisplay"
+				m.state = stateEpisodeDisplay
 				if m.showDetails {
-					return m, fetchDetailsCmd(m.episodeRows[m.table.Cursor()].IMDBID)
+					return m, fetchDetailsCmd(m.client, m.episodeRows[m.table.Cursor()].IMDBID)
 				}
 				return m, nil
-			} else if m.state == "episodeDisplay" {
+			} else if m.state == stateEpisodeDisplay {
 				imdbID := m.episodeRows[m.table.Cursor()].IMDBID
 				openBrowser(fmt.Sprintf("https://www.imdb.com/title/%s", imdbID))
 				return m, tea.Quit
@@ -301,10 +276,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) View() string {
-	if m.state == "newQuery" {
+	if m.state == stateNewQuery {
 		return m.newQueryInput.View() + "\n\nPress enter to search."
 	}
-	if m.state == "loading" {
+	if m.state == stateLoading {
 		return "Searching... " + m.spinner.View()
 	}
 	view := ""
@@ -327,6 +302,7 @@ func main() {
 		Version: Version,
 		Run: func(cmd *cobra.Command, args []string) {
 			title := strings.Join(args, " ")
+			apiKey := os.Getenv("OMDB_API_KEY")
 			if apiKey == "" {
 				fmt.Println("Error: OMDB_API_KEY environment variable is not set.")
 				return
@@ -336,12 +312,13 @@ func main() {
 			s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("36"))
 
 			m := model{
-				table:        builtShowsTable([]Program{}),
-				programs:     []Program{},
-				programCache: make(map[string]Program),
+				client:       imdb.NewClient(apiKey),
+				table:        builtShowsTable([]imdb.Program{}),
+				programs:     []imdb.Program{},
+				programCache: make(map[string]imdb.Program),
 				query:        title,
 				year:         year,
-				state:        "loading",
+				state:        stateLoading,
 				spinner:      s,
 			}
 
@@ -377,14 +354,14 @@ func builtSeasonSelection(m model) (model, tea.Cmd) {
 		table.WithFocused(true),
 	)
 	m.table.SetHeight(len(seasonRows) + 2)
-	m.state = "seasonSelection"
+	m.state = stateSeasonSelection
 	if m.showDetails {
-		return m, fetchDetailsCmd(m.selectedProgram.IMDBID)
+		return m, fetchDetailsCmd(m.client, m.selectedProgram.IMDBID)
 	}
 	return m, nil
 }
 
-func builtShowsTable(programs []Program) table.Model {
+func builtShowsTable(programs []imdb.Program) table.Model {
 	maxTitleLength := 0
 	for _, movie := range programs {
 		if len(movie.Title) > maxTitleLength {
@@ -442,66 +419,10 @@ func openBrowser(url string) {
 	}
 }
 
-func searchOMDB(title string, year string) ([]string, error) {
-	encodedTitle := url.QueryEscape(title)
-	url := fmt.Sprintf("https://www.omdbapi.com/?s=%s&y=%s&apikey=%s", encodedTitle, year, apiKey)
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Search []struct {
-			ImdbID string `json:"imdbID"`
-		} `json:"Search"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
-	}
-
-	var IMDBIDs []string
-	for _, item := range result.Search {
-		IMDBIDs = append(IMDBIDs, item.ImdbID)
-	}
-
-	return IMDBIDs, nil
-}
-
-func getProgramInfo(imdbID string) (Program, error) {
-	url := fmt.Sprintf("https://www.omdbapi.com/?i=%s&apikey=%s", imdbID, apiKey)
-	resp, err := http.Get(url)
-	if err != nil {
-		return Program{}, err
-	}
-	defer resp.Body.Close()
-
-	var info Program
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return Program{}, err
-	}
-
-	return info, nil
-}
-
-func getEpisodes(imdbID, season string) ([]Program, error) {
-	url := fmt.Sprintf("https://www.omdbapi.com/?i=%s&Season=%s&apikey=%s", imdbID, season, apiKey)
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var epResponse EpisodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&epResponse); err != nil {
-		return nil, err
-	}
-	return epResponse.Episodes, nil
-}
-
 func maybeUpdateDetails(m model) (model, tea.Cmd) {
-	if m.showDetails && (m.state == "" || m.state == "default" || m.state == "episodeDisplay") {
+	if m.showDetails && (m.state == stateList || m.state == stateEpisodeDisplay) {
 		var imdbID string
-		if m.state == "" || m.state == "default" {
+		if m.state == stateList {
 			imdbID = m.programs[m.table.Cursor()].IMDBID
 		} else {
 			imdbID = m.episodeRows[m.table.Cursor()].IMDBID
@@ -510,19 +431,19 @@ func maybeUpdateDetails(m model) (model, tea.Cmd) {
 			m.infoViewport.SetContent(buildDetails(program))
 			return m, nil
 		}
-		return m, fetchDetailsCmd(imdbID)
+		return m, fetchDetailsCmd(m.client, imdbID)
 	}
 	return m, nil
 }
 
-func fetchDetailsCmd(imdbID string) tea.Cmd {
+func fetchDetailsCmd(client *imdb.Client, imdbID string) tea.Cmd {
 	return func() tea.Msg {
-		program, err := getProgramInfo(imdbID)
+		program, err := client.ProgramInfo(imdbID)
 		return detailsMsg{details: program, err: err, imdbID: imdbID}
 	}
 }
 
-func buildDetails(program Program) string {
+func buildDetails(program imdb.Program) string {
 	return fmt.Sprintf(
 		"Title: %s\nYear: %s\nRated: %s\nGenre: %s\nDirector: %s\nActors: %s\nPlot: %s\nAwards: %s",
 		program.Title,
