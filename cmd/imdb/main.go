@@ -24,6 +24,9 @@ import (
 
 var Version = "dev"
 
+// detailWidth is the render width of the details viewport.
+const detailWidth = 100
+
 var (
 	titleColor  = color.New(color.FgCyan).SprintFunc()
 	yearColor   = color.New(color.FgGreen).SprintFunc()
@@ -96,7 +99,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case detailsMsg:
 		m.programCache[msg.imdbID] = msg.details
-		m.infoViewport.SetContent(buildDetails(msg.details))
+		setDetails(&m.infoViewport, msg.details)
 		return m, nil
 	}
 	if m.state == stateNewQuery {
@@ -137,11 +140,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else {
 					imdbID = m.episodeRows[m.table.Cursor()].IMDBID
 				}
-				vp := viewport.New(100, 10)
+				vp := viewport.New(detailWidth, 10)
 				vp.SetContent("")
 				m.infoViewport = vp
 				if program, ok := m.programCache[imdbID]; ok {
-					m.infoViewport.SetContent(buildDetails(program))
+					setDetails(&m.infoViewport, program)
 					return m, nil
 				}
 				return m, fetchDetailsCmd(m.client, imdbID)
@@ -179,7 +182,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.showDetails {
 					imdbID := m.programs[m.table.Cursor()].IMDBID
 					if program, ok := m.programCache[imdbID]; ok {
-						m.infoViewport.SetContent(buildDetails(program))
+						setDetails(&m.infoViewport, program)
 						return m, nil
 					}
 					return m, fetchDetailsCmd(m.client, imdbID)
@@ -428,7 +431,7 @@ func maybeUpdateDetails(m model) (model, tea.Cmd) {
 			imdbID = m.episodeRows[m.table.Cursor()].IMDBID
 		}
 		if program, ok := m.programCache[imdbID]; ok {
-			m.infoViewport.SetContent(buildDetails(program))
+			setDetails(&m.infoViewport, program)
 			return m, nil
 		}
 		return m, fetchDetailsCmd(m.client, imdbID)
@@ -444,7 +447,7 @@ func fetchDetailsCmd(client *imdb.Client, imdbID string) tea.Cmd {
 }
 
 func buildDetails(program imdb.Program) string {
-	return fmt.Sprintf(
+	details := fmt.Sprintf(
 		"Title: %s\nYear: %s\nRated: %s\nGenre: %s\nDirector: %s\nActors: %s\nPlot: %s\nAwards: %s",
 		program.Title,
 		program.Year,
@@ -455,4 +458,14 @@ func buildDetails(program imdb.Program) string {
 		program.Plot,
 		program.Awards,
 	)
+	// Wrap long lines (e.g. Plot) to the viewport width so they don't get truncated.
+	return lipgloss.NewStyle().Width(detailWidth).Render(details)
+}
+
+// setDetails renders the program details into the viewport and grows the
+// viewport height to fit the (wrapped) content so nothing is cut off.
+func setDetails(vp *viewport.Model, program imdb.Program) {
+	content := buildDetails(program)
+	vp.SetContent(content)
+	vp.Height = lipgloss.Height(content)
 }

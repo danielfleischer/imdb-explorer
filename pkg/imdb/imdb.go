@@ -85,7 +85,7 @@ func (c *Client) Search(title, year string) ([]string, error) {
 // ProgramInfo fetches the full details for a single IMDB ID.
 func (c *Client) ProgramInfo(imdbID string) (Program, error) {
 	var info Program
-	if err := c.get(url.Values{"i": {imdbID}}, &info); err != nil {
+	if err := c.get(url.Values{"i": {imdbID}, "plot": {"full"}}, &info); err != nil {
 		return Program{}, err
 	}
 	return info, nil
