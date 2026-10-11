@@ -24,7 +24,7 @@ imdb the matrix
 
 ## Prerequisites
 
-- Go installed (tested with go 1.24.1).
+- Go 1.26 or newer installed.
 - Environment variable `OMDB_API_KEY` set with your [OMDB API](https://www.omdbapi.com/) (free) key.
 
 ## Installation
