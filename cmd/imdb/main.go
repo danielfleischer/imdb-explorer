@@ -49,11 +49,11 @@ const (
 
 func newSearchCmd(client *imdb.Client, query, year string) tea.Cmd {
 	return func() tea.Msg {
-		programs, err := client.SearchWithDetails(query, year)
+		result, err := client.SearchWithFallback(query, year)
 		if err != nil {
 			return searchResultsMsg{err: err}
 		}
-		return searchResultsMsg{programs: programs}
+		return searchResultsMsg{programs: result.Programs, similar: result.Similar}
 	}
 }
 
@@ -64,6 +64,7 @@ type detailsMsg struct {
 }
 type searchResultsMsg struct {
 	programs []imdb.Program
+	similar  bool
 	err      error
 }
 
@@ -81,6 +82,8 @@ type model struct {
 	spinner         spinner.Model
 	query           string
 	year            string
+	searchSimilar   bool
+	searchErr       error
 }
 
 func (m model) Init() tea.Cmd {
@@ -88,15 +91,20 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if key, ok := msg.(tea.KeyMsg); ok && key.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
 	switch msg := msg.(type) {
 	case searchResultsMsg:
-		if msg.err != nil {
-			return m, tea.Quit
-		}
+		m.searchErr = msg.err
+		m.searchSimilar = msg.similar
 		m.programs = msg.programs
 		m.table = builtShowsTable(msg.programs)
 		m.state = stateList
-		return m, nil
+		for _, program := range msg.programs {
+			m.programCache[program.IMDBID] = program
+		}
+		return maybeUpdateDetails(m)
 	case detailsMsg:
 		m.programCache[msg.imdbID] = msg.details
 		setDetails(&m.infoViewport, msg.details)
@@ -107,6 +115,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.newQueryInput, cmd = m.newQueryInput.Update(msg)
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.String() == "enter" {
 			query := m.newQueryInput.Value()
+			m.query = query
 			m.state = stateLoading
 			s := spinner.New()
 			s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("36"))
@@ -122,6 +131,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		if len(m.table.Rows()) == 0 {
+			switch msg.String() {
+			case "enter", "tab", "r", "up", "ctrl+p", "p", "down", "ctrl+n", "n":
+				return m, nil
+			}
+		}
 		switch msg.String() {
 		case "ctrl+c", "q":
 			return m, tea.Quit
@@ -179,7 +194,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Go back one level: to the main results table.
 				m.table = builtShowsTable(m.programs)
 				m.state = stateList
-				if m.showDetails {
+				if m.showDetails && len(m.programs) > 0 {
 					imdbID := m.programs[m.table.Cursor()].IMDBID
 					if program, ok := m.programCache[imdbID]; ok {
 						setDetails(&m.infoViewport, program)
@@ -263,7 +278,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.table.SetHeight(len(tableRows) + 2)
 				m.episodeRows = episodeRows
 				m.state = stateEpisodeDisplay
-				if m.showDetails {
+				if m.showDetails && len(m.episodeRows) > 0 {
 					return m, fetchDetailsCmd(m.client, m.episodeRows[m.table.Cursor()].IMDBID)
 				}
 				return m, nil
@@ -286,8 +301,18 @@ func (m model) View() string {
 		return "Searching... " + m.spinner.View()
 	}
 	view := ""
+	if m.state == stateList {
+		switch {
+		case m.searchErr != nil:
+			view = fmt.Sprintf("Search failed: %v\n\n", m.searchErr)
+		case len(m.programs) == 0:
+			view = fmt.Sprintf("No titles found for %q. Press s to try another query.\n\n", m.query)
+		case m.searchSimilar:
+			view = fmt.Sprintf("See also: titles similar to %q\n\n", m.query)
+		}
+	}
 	view += m.table.View() + hintColor("\n\nRET: browse | r: reviews | TAB: toggle details | up/down/n/p: move | b: back | s: new query | q: quit")
-	if m.showDetails {
+	if m.showDetails && len(m.table.Rows()) > 0 {
 		view += infoColor("\n================ DETAILS =================\n\n")
 		view += infoColor(m.infoViewport.View() + "\n")
 		view += infoColor("=========================================\n")
@@ -423,7 +448,7 @@ func openBrowser(url string) {
 }
 
 func maybeUpdateDetails(m model) (model, tea.Cmd) {
-	if m.showDetails && (m.state == stateList || m.state == stateEpisodeDisplay) {
+	if m.showDetails && len(m.table.Rows()) > 0 && (m.state == stateList || m.state == stateEpisodeDisplay) {
 		var imdbID string
 		if m.state == stateList {
 			imdbID = m.programs[m.table.Cursor()].IMDBID

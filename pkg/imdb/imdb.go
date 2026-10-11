@@ -4,6 +4,7 @@ package imdb
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sync"
@@ -61,23 +62,22 @@ func (c *Client) get(query url.Values, v any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("OMDB returned HTTP %d", resp.StatusCode)
+	}
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
 // Search returns the IMDB IDs matching the given title and optional year.
 func (c *Client) Search(title, year string) ([]string, error) {
-	var result struct {
-		Search []struct {
-			ImdbID string `json:"imdbID"`
-		} `json:"Search"`
-	}
-	if err := c.get(url.Values{"s": {title}, "y": {year}}, &result); err != nil {
+	programs, err := c.searchTitles(title, year)
+	if err != nil {
 		return nil, err
 	}
 
-	ids := make([]string, 0, len(result.Search))
-	for _, item := range result.Search {
-		ids = append(ids, item.ImdbID)
+	ids := make([]string, 0, len(programs))
+	for _, item := range programs {
+		ids = append(ids, item.IMDBID)
 	}
 	return ids, nil
 }
@@ -100,23 +100,23 @@ func (c *Client) Episodes(imdbID, season string) ([]Program, error) {
 	return resp.Episodes, nil
 }
 
-// SearchWithDetails searches for a title and concurrently fetches the full
-// details for every match, preserving the original search order.
+// SearchWithDetails searches for a title, falling back to similar titles when
+// there are no matches, and concurrently fetches their full details.
 func (c *Client) SearchWithDetails(title, year string) ([]Program, error) {
-	ids, err := c.Search(title, year)
-	if err != nil {
-		return nil, err
-	}
+	result, err := c.SearchWithFallback(title, year)
+	return result.Programs, err
+}
 
-	programs := make([]Program, len(ids))
-	errs := make([]error, len(ids))
+func (c *Client) fetchProgramDetails(matches []Program) ([]Program, error) {
+	programs := make([]Program, len(matches))
+	errs := make([]error, len(matches))
 	var wg sync.WaitGroup
-	for i, id := range ids {
+	for i, match := range matches {
 		wg.Add(1)
 		go func(i int, id string) {
 			defer wg.Done()
 			programs[i], errs[i] = c.ProgramInfo(id)
-		}(i, id)
+		}(i, match.IMDBID)
 	}
 	wg.Wait()
 

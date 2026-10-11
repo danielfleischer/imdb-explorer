@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -15,6 +17,54 @@ func newTestModel() model {
 		programs:     nil,
 		programCache: make(map[string]imdb.Program),
 		state:        stateLoading,
+	}
+}
+
+func TestSeeAlsoHint(t *testing.T) {
+	m := newTestModel()
+	m.query = "silver orcherd"
+	updated, _ := m.Update(searchResultsMsg{
+		programs: []imdb.Program{{Title: "Silver Orchard", IMDBID: "tt1"}},
+		similar:  true,
+	})
+	m = updated.(model)
+	if !strings.Contains(m.View(), `See also: titles similar to "silver orcherd"`) {
+		t.Fatalf("missing fallback hint: %s", m.View())
+	}
+	updated, _ = m.Update(searchResultsMsg{programs: m.programs})
+	if strings.Contains(updated.(model).View(), "See also:") {
+		t.Fatal("normal results retained the fallback hint")
+	}
+}
+
+func TestEmptySearchRemainsUsable(t *testing.T) {
+	for _, searchErr := range []error{nil, errors.New("Invalid API key!")} {
+		m := newTestModel()
+		m.query = "silver orcherd"
+		m.showDetails = true
+		updated, cmd := m.Update(searchResultsMsg{err: searchErr})
+		m = updated.(model)
+		if cmd != nil || m.state != stateList {
+			t.Fatalf("empty search should allow retry: state=%v, cmd=%v", m.state, cmd)
+		}
+		want := "No titles found"
+		if searchErr != nil {
+			want = "Search failed: Invalid API key!"
+		}
+		if !strings.Contains(m.View(), want) {
+			t.Fatalf("missing message %q: %s", want, m.View())
+		}
+		for _, key := range []tea.KeyMsg{keyPress("r"), keyPress("n"), keyPress("p"), {Type: tea.KeyEnter}, {Type: tea.KeyTab}} {
+			updated, cmd = m.Update(key)
+			m = updated.(model)
+			if cmd != nil {
+				t.Fatalf("empty table key %q produced a command", key.String())
+			}
+		}
+		updated, _ = m.Update(keyPress("s"))
+		if updated.(model).state != stateNewQuery {
+			t.Fatal("cannot start a new query after empty/error results")
+		}
 	}
 }
 

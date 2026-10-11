@@ -17,6 +17,13 @@ Run the compiled binary with the movie or show title as an argument, and optiona
 imdb the matrix
 ```
 
+If the full query finds no matches, the app searches up to four distinct words
+(at least three characters long), merges titles from the first page of each
+search, and removes duplicate IMDb IDs. It shows up to ten titles under
+"See also", ranked by spelling similarity to your original query. The year filter
+also applies to these searches. This fallback needs at least one correctly
+spelled word and cannot correct a single-word typo.
+
 > [!TIP]
 > Browse with `RET`, toggle info-box with `TAB`, see reviews with `r`, go back with `b`.
 
